@@ -214,6 +214,8 @@ function simulateEvents(room) {
  * server/key gagal agar live tidak bisu. */
 const TTS_VOICE = "Fenrir";
 const GEMINI_TTS_MODEL = process.env.GEMINI_TTS_MODEL || "gemini-3.1-flash-tts-preview";
+const GEMINI_TTS_MODELS = [GEMINI_TTS_MODEL, "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"]
+  .filter((v, i, a) => a.indexOf(v) === i);
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
 const TTS_STYLE = "Ucapkan sebagai komentator live Indonesia yang semangat, friendly, dan sopan. " +
   "Natural seperti komentator, tidak kaku, tidak sok akrab, tidak lebay. " +
@@ -236,10 +238,10 @@ function ttsRateOk(ip) {
   arr.push(now); ttsHits.set(ip, arr);
   return true;
 }
-function buildGeminiTtsRequest(text) {
+function buildGeminiTtsRequest(text, model) {
   return {
     url: "https://generativelanguage.googleapis.com/v1beta/models/" +
-      encodeURIComponent(GEMINI_TTS_MODEL) + ":generateContent",
+      encodeURIComponent(model || GEMINI_TTS_MODEL) + ":generateContent",
     body: {
       contents: [{ parts: [{ text: TTS_STYLE + text }] }],
       generationConfig: {
@@ -282,21 +284,34 @@ async function synthesizeFenrir(text, fetchImpl) {
   if (ttsActive >= 3) await new Promise((r) => ttsWaiters.push(r));
   ttsActive++;
   try {
-    const req = buildGeminiTtsRequest(text);
     const doFetch = fetchImpl || fetch;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 25000);
-    let res;
-    try {
-      res = await doFetch(req.url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
-        body: JSON.stringify(req.body),
-        signal: ctrl.signal,
-      });
-    } finally { clearTimeout(timer); }
-    if (!res.ok) throw new Error("Gemini TTS HTTP " + res.status);
-    const buf = audioFromGemini(await res.json());
+    let buf = null, lastErr = null;
+    for (const model of GEMINI_TTS_MODELS) {
+      const req = buildGeminiTtsRequest(text, model);
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 25000);
+      let res;
+      try {
+        res = await doFetch(req.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+          body: JSON.stringify(req.body),
+          signal: ctrl.signal,
+        });
+      } catch (e) { lastErr = e; continue; }
+      finally { clearTimeout(timer); }
+      if (!res.ok) {
+        let detail = "";
+        try { detail = String(await res.text()).slice(0, 300); } catch (e) {}
+        console.log("Gemini TTS gagal", model, "HTTP", res.status, detail.replace(/[A-Za-z0-9_-]{24,}/g, "[redacted]"));
+        lastErr = new Error("Gemini TTS HTTP " + res.status);
+        if (res.status === 400 || res.status === 404) continue;
+        break;
+      }
+      try { buf = audioFromGemini(await res.json()); break; }
+      catch (e) { console.log("Gemini TTS audio kosong", model); lastErr = e; }
+    }
+    if (!buf) throw lastErr || new Error("tts gagal");
     if (!buf.length) throw new Error("tts kosong");
     ttsCache.set(key, { buf, at: Date.now() });
     if (ttsCache.size > TTS_CACHE_MAX) {
@@ -352,7 +367,8 @@ function handleTts(req, res) {
       res.end(buf);
     } catch (e) {
       res.writeHead(502, Object.assign({ "Content-Type": "application/json" }, cors));
-      res.end(JSON.stringify({ ok: false, error: "sintesis gagal, aplikasi fallback suara bawaan" }));
+      console.log("POST /tts gagal:", e && e.message);
+      res.end(JSON.stringify({ ok: false, error: "sintesis gagal", detail: String(e && e.message || "gagal").slice(0, 120) }));
     }
   });
 }
