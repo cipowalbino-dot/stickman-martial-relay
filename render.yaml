@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: stickman-martial-relay
+    runtime: node
+    plan: free
+    region: singapore
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: EULER_API_KEY
+        sync: false
+      - key: RELAY_TOKEN
+        sync: false
