@@ -9,6 +9,7 @@
  *   PORT           port HTTP/WS (default 8787)
  *   EULER_API_KEY  API key gratis EulerStream (wajib; anonim ditolak 401)
  *   RELAY_TOKEN    token rahasia buatan sendiri; aplikasi wajib mengirimnya
+ *   GEMINI_API_KEY API key Gemini untuk suara komentator Fenrir (env saja)
  *   SIMULATE=1     mode tes lokal: kirim event contoh berlabel simulasi
  */
 const http = require("http");
@@ -204,12 +205,165 @@ function simulateEvents(room) {
   room.simTimer = setTimeout(tick, 1200);
 }
 
+
+/* ---- Suara komentator Fenrir (Gemini TTS) ----
+ * POST /tts {text} + header x-relay-token -> WAV.
+ * Fenrir: excitable, semangat layaknya komentator. API key hanya dari
+ * env GEMINI_API_KEY di Railway; tidak pernah dikirim ke aplikasi/chat.
+ * Cache frasa, rate limit, timeout. Aplikasi fallback TTS Android bila
+ * server/key gagal agar live tidak bisu. */
+const TTS_VOICE = "Fenrir";
+const GEMINI_TTS_MODEL = process.env.GEMINI_TTS_MODEL || "gemini-3.1-flash-tts-preview";
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const TTS_STYLE = "Ucapkan sebagai komentator live Indonesia yang semangat, friendly, dan sopan. " +
+  "Natural seperti komentator, tidak kaku, tidak sok akrab, tidak lebay. " +
+  "Baca persis teks berikut tanpa menambah kata: ";
+const ttsCache = new Map(); // sha256(model|voice|text) -> {buf, at}
+const TTS_CACHE_MAX = 200;
+const ttsHits = new Map(); // ip -> [timestamps]
+let ttsActive = 0;
+const ttsWaiters = [];
+function tokenOk(givenRaw) {
+  if (!RELAY_TOKEN) return false;
+  const given = Buffer.from(String(givenRaw || ""));
+  const want = Buffer.from(RELAY_TOKEN);
+  return given.length === want.length && crypto.timingSafeEqual(given, want);
+}
+function ttsRateOk(ip) {
+  const now = Date.now();
+  const arr = (ttsHits.get(ip) || []).filter((t) => now - t < 60000);
+  if (arr.length >= 60) { ttsHits.set(ip, arr); return false; }
+  arr.push(now); ttsHits.set(ip, arr);
+  return true;
+}
+function buildGeminiTtsRequest(text) {
+  return {
+    url: "https://generativelanguage.googleapis.com/v1beta/models/" +
+      encodeURIComponent(GEMINI_TTS_MODEL) + ":generateContent",
+    body: {
+      contents: [{ parts: [{ text: TTS_STYLE + text }] }],
+      generationConfig: {
+        responseModalities: ["AUDIO"],
+        speechConfig: {
+          voiceConfig: { prebuiltVoiceConfig: { voiceName: TTS_VOICE } },
+        },
+      },
+    },
+  };
+}
+function pcmToWav(pcm, sampleRate) {
+  const rate = sampleRate || 24000;
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0); header.writeUInt32LE(36 + pcm.length, 4);
+  header.write("WAVE", 8); header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16); header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(1, 22); header.writeUInt32LE(rate, 24);
+  header.writeUInt32LE(rate * 2, 28); header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34); header.write("data", 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+function audioFromGemini(json) {
+  const parts = (((json || {}).candidates || [])[0] || {}).content?.parts || [];
+  const part = parts.find((x) => x && x.inlineData && x.inlineData.data);
+  if (!part) throw new Error("audio Gemini kosong");
+  const raw = Buffer.from(part.inlineData.data, "base64");
+  const mime = String(part.inlineData.mimeType || "");
+  if (/wav/i.test(mime) || raw.slice(0, 4).toString() === "RIFF") return raw;
+  const rateMatch = mime.match(/rate=(\d+)/i);
+  return pcmToWav(raw, rateMatch ? Number(rateMatch[1]) : 24000);
+}
+async function synthesizeFenrir(text, fetchImpl) {
+  const key = crypto.createHash("sha256")
+    .update(GEMINI_TTS_MODEL + "|" + TTS_VOICE + "|" + text).digest("hex");
+  const hit = ttsCache.get(key);
+  if (hit) { hit.at = Date.now(); return { buf: hit.buf, cached: true }; }
+  if (!GEMINI_API_KEY && !fetchImpl) throw new Error("GEMINI_API_KEY belum diisi");
+  if (ttsActive >= 3) await new Promise((r) => ttsWaiters.push(r));
+  ttsActive++;
+  try {
+    const req = buildGeminiTtsRequest(text);
+    const doFetch = fetchImpl || fetch;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 25000);
+    let res;
+    try {
+      res = await doFetch(req.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
+        body: JSON.stringify(req.body),
+        signal: ctrl.signal,
+      });
+    } finally { clearTimeout(timer); }
+    if (!res.ok) throw new Error("Gemini TTS HTTP " + res.status);
+    const buf = audioFromGemini(await res.json());
+    if (!buf.length) throw new Error("tts kosong");
+    ttsCache.set(key, { buf, at: Date.now() });
+    if (ttsCache.size > TTS_CACHE_MAX) {
+      let oldest = null, oldestAt = Infinity;
+      ttsCache.forEach((v, k) => { if (v.at < oldestAt) { oldestAt = v.at; oldest = k; } });
+      if (oldest) ttsCache.delete(oldest);
+    }
+    return { buf, cached: false };
+  } finally {
+    ttsActive--;
+    const next = ttsWaiters.shift();
+    if (next) next();
+  }
+}
+function handleTts(req, res) {
+  const cors = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "content-type, x-relay-token",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+  };
+  if (req.method === "OPTIONS") { res.writeHead(204, cors); res.end(); return; }
+  if (req.method !== "POST") { res.writeHead(405, cors); res.end("method"); return; }
+  if (!tokenOk(req.headers["x-relay-token"])) {
+    res.writeHead(401, Object.assign({ "Content-Type": "application/json" }, cors));
+    res.end(JSON.stringify({ ok: false, error: "token salah" }));
+    return;
+  }
+  const ip = String(req.socket.remoteAddress || "?");
+  if (!ttsRateOk(ip)) {
+    res.writeHead(429, Object.assign({ "Content-Type": "application/json" }, cors));
+    res.end(JSON.stringify({ ok: false, error: "terlalu sering" }));
+    return;
+  }
+  let body = "";
+  req.on("data", (d) => { body += d; if (body.length > 4096) req.destroy(); });
+  req.on("end", async () => {
+    let text = "";
+    try { text = String(JSON.parse(body || "{}").text || ""); } catch (e) {}
+    text = text.replace(/https?:\/\/\S+/g, "tautan").replace(/\s+/g, " ").trim().slice(0, 240);
+    if (!text) {
+      res.writeHead(400, Object.assign({ "Content-Type": "application/json" }, cors));
+      res.end(JSON.stringify({ ok: false, error: "teks kosong" }));
+      return;
+    }
+    try {
+      const { buf, cached } = await synthesizeFenrir(text);
+      res.writeHead(200, Object.assign({
+        "Content-Type": "audio/wav",
+        "Content-Length": buf.length,
+        "X-TTS-Voice": TTS_VOICE,
+        "X-TTS-Cache": cached ? "hit" : "miss",
+      }, cors));
+      res.end(buf);
+    } catch (e) {
+      res.writeHead(502, Object.assign({ "Content-Type": "application/json" }, cors));
+      res.end(JSON.stringify({ ok: false, error: "sintesis gagal, aplikasi fallback suara bawaan" }));
+    }
+  });
+}
+
 const server = http.createServer((req, res) => {
   if (req.url === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, simulate: SIMULATE, hasApiKey: !!EULER_API_KEY, rooms: rooms.size }));
+    res.end(JSON.stringify({ ok: true, simulate: SIMULATE, hasApiKey: !!EULER_API_KEY, rooms: rooms.size, tts: true, ttsVoice: TTS_VOICE, ttsReady: !!GEMINI_API_KEY, ttsModel: GEMINI_TTS_MODEL }));
     return;
   }
+  if (req.url === "/tts") { handleTts(req, res); return; }
   res.writeHead(404, { "Content-Type": "text/plain" });
   res.end("not found");
 });
@@ -286,4 +440,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { normalize, cleanUsername, classifyError };
+module.exports = { normalize, cleanUsername, classifyError, synthesizeFenrir, buildGeminiTtsRequest, audioFromGemini, tokenOk, TTS_VOICE, GEMINI_TTS_MODEL };
